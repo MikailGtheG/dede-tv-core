@@ -47,6 +47,8 @@ pub const MAX_SPOT_MS: u64 = 10 * 60_000;
 pub const MAX_SPOTS: usize = 200;
 /// No break in a film's last two minutes.
 pub const AD_TAIL_MS: u64 = 120_000;
+/// Breaks per film at most (a week of film at the shortest interval).
+pub const MAX_BREAKS: u64 = 10_080;
 
 /// Upper bound for one EPG query, independent of the requested window.
 pub const MAX_SCHEDULE_SLOTS: usize = 5000;
@@ -310,13 +312,12 @@ impl VirtualChannels {
         let mut position = elapsed % total;
         let playlist = shuffle_cycle(&videos, seed, cycle);
         for video in playlist {
-            let parts = segments(&video, ads.as_ref(), seed);
-            let length: u64 = parts.iter().map(|p| p.length_ms).sum();
+            let length = film_length(&video, ads.as_ref(), seed);
             if position >= length {
                 position -= length;
                 continue;
             }
-            for part in parts {
+            for part in segments(&video, ads.as_ref(), seed) {
                 if position < part.length_ms {
                     return Ok(Playback {
                         path: part.path,
@@ -472,12 +473,20 @@ fn pick_spot<'a>(plan: &'a AdPlan, seed: u64, film: &str, index: u64) -> &'a Spo
     &plan.spots[plan.spots.len() - 1]
 }
 
+/// Breaks in a film: every `interval_ms`, none in the last two minutes, at
+/// most `MAX_BREAKS` (bounds the work for absurd durations).
+fn break_count(video: &Video, plan: &AdPlan) -> u64 {
+    video
+        .duration_ms
+        .checked_sub(AD_TAIL_MS + 1)
+        .map_or(0, |room| (room / plan.interval_ms).min(MAX_BREAKS))
+}
+
 fn segments(video: &Video, ads: Option<&AdPlan>, seed: u64) -> Vec<Segment> {
     let mut parts = Vec::new();
     let mut offset = 0;
     if let Some(plan) = ads {
-        let mut index = 1;
-        while index * plan.interval_ms + AD_TAIL_MS < video.duration_ms {
+        for index in 1..=break_count(video, plan) {
             let cut = index * plan.interval_ms;
             parts.push(Segment {
                 path: video.path.clone(),
@@ -495,7 +504,6 @@ fn segments(video: &Video, ads: Option<&AdPlan>, seed: u64) -> Vec<Segment> {
                 interrupt: false,
             });
             offset = cut;
-            index += 1;
         }
     }
     parts.push(Segment {
@@ -508,11 +516,15 @@ fn segments(video: &Video, ads: Option<&AdPlan>, seed: u64) -> Vec<Segment> {
     parts
 }
 
+/// Length of a film's programme item, breaks included, without building
+/// its parts.
 fn film_length(video: &Video, ads: Option<&AdPlan>, seed: u64) -> u64 {
-    segments(video, ads, seed)
-        .iter()
-        .map(|part| part.length_ms)
-        .sum()
+    let Some(plan) = ads else {
+        return video.duration_ms;
+    };
+    (1..=break_count(video, plan)).fold(video.duration_ms, |length, index| {
+        length.saturating_add(pick_spot(plan, seed, &video.path, index).duration_ms)
+    })
 }
 
 fn permutation(videos: &[Video], seed: u64, cycle: u64) -> Vec<Video> {
@@ -617,6 +629,25 @@ mod tests {
         // Without ads the old schedule is back.
         s.set_ads("Kino", None).unwrap();
         assert_eq!(at(10 * min + 10_000).path, "/m/film.mkv");
+    }
+
+    #[test]
+    fn film_length_matches_its_parts_and_breaks_are_bounded() {
+        let ads = plan(60_000, &[("/s/a", 7_000, 3), ("/s/b", 11_000, 8)]);
+        for ms in [1, AD_TAIL_MS, AD_TAIL_MS + 60_001, 7_200_000, 7_380_000] {
+            let film = v("/m/f.mkv", ms);
+            let parts: u64 = segments(&film, Some(&ads), 3)
+                .iter()
+                .map(|p| p.length_ms)
+                .sum();
+            assert_eq!(film_length(&film, Some(&ads), 3), parts, "{ms}");
+        }
+        // 7_380_000 ms: breaks at 1..=120 min, none at 121 (tail).
+        assert_eq!(break_count(&v("/m/f.mkv", 7_380_000), &ads), 120);
+        // A broken duration must not hang or overflow.
+        let huge = v("/m/huge.mkv", u64::MAX / 2);
+        assert_eq!(break_count(&huge, &ads), MAX_BREAKS);
+        assert!(film_length(&huge, Some(&ads), 3) > u64::MAX / 2);
     }
 
     #[test]
