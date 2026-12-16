@@ -1,6 +1,6 @@
 //! Local administrative CLI for the Dede TV Core prototype.
 //! Intentionally no HTTP listener. Only trusted administrators may modify this SQLite DB.
-use dede_tv_core::{kodi, transport, Video, VirtualChannels};
+use dede_tv_core::{kodi, transport, AdPlan, Video, VirtualChannels};
 use std::env;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +24,8 @@ fn usage() -> &'static str {
        schedule NAME HOURS   (JSON programme list from now, at most 168 h)\n\
        request-pvr CHANNEL_ID\n\
        request-virtual NAME APPROVED_MEDIA_ROOT\n\
+       segment NAME APPROVED_MEDIA_ROOT   (JSON: request, until_ms, ad, interrupt)\n\
+       ads NAME PLAN_JSON|none   (ad breaks: {interval_ms, spots: [{path, duration_ms, weight}]})\n\
        play-pvr CHANNEL_ID\n\
        resume-last APPROVED_MEDIA_ROOT\n\
        play-virtual NAME APPROVED_MEDIA_ROOT\n\
@@ -210,6 +212,39 @@ fn run() -> Result<(), String> {
             let request = kodi::open_virtual_channel(&play, &[PathBuf::from(&params[1])], 1)
                 .map_err(|e| format!("{e:?}"))?;
             println!("{request}");
+        }
+        "segment" if params.len() == 2 => {
+            validate_virtual_resume_name(&params[0])?;
+            let play = channels
+                .current(&params[0], now_ms()?)
+                .map_err(|e| format!("{e:?}"))?;
+            let request = kodi::open_virtual_channel(&play, &[PathBuf::from(&params[1])], 1)
+                .map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "request": request,
+                    "until_ms": play.next_transition_ms,
+                    "ad": play.ad,
+                    "interrupt": play.interrupt,
+                })
+            );
+        }
+        "ads" if params.len() == 2 => {
+            validate_virtual_resume_name(&params[0])?;
+            let plan: Option<AdPlan> = if params[1] == "none" {
+                None
+            } else {
+                Some(serde_json::from_str(&params[1]).map_err(|_| "invalid ad plan")?)
+            };
+            channels
+                .set_ads(&params[0], plan.as_ref())
+                .map_err(|e| format!("{e:?}"))?;
+            println!(
+                "Ads {} for channel {:?}",
+                if plan.is_some() { "on" } else { "off" },
+                params[0]
+            );
         }
         "resume-last" if params.len() == 1 => {
             if let Some(last) = channels.last_channel().map_err(|e| format!("{e:?}"))? {

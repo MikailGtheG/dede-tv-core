@@ -113,6 +113,8 @@ mod tests {
             path: movie.to_string_lossy().to_string(),
             position_ms: 3_726_123,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         let r = open_virtual_channel(&playback, &[dir.path().to_path_buf()], 5).unwrap();
         assert_eq!(r["params"]["options"]["resume"]["hours"], 1);
@@ -135,6 +137,8 @@ mod tests {
             path: foreign.to_string_lossy().to_string(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         assert!(matches!(
             open_virtual_channel(&item, &[allowed.path().to_path_buf()], 1),
@@ -164,6 +168,8 @@ mod tests {
             path: document.to_string_lossy().to_string(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         assert!(matches!(
             open_virtual_channel(&item, &[dir.path().to_path_buf()], 1),
@@ -184,6 +190,8 @@ mod tests {
             path: private_video.to_str().unwrap().to_owned(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         assert!(matches!(
             open_virtual_channel(&item, &[approved], 1),
@@ -200,6 +208,8 @@ mod tests {
             path: movie.to_str().unwrap().to_owned(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         fs::write(&movie, b"").unwrap();
         assert!(matches!(
@@ -219,6 +229,8 @@ mod tests {
             path: episode.to_string_lossy().into_owned(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         let request = open_virtual_channel(&item, &[dir.path().to_path_buf()], 7).unwrap();
         assert_eq!(
@@ -241,6 +253,8 @@ mod tests {
             path: alias.to_str().unwrap().to_owned(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         // The input is valid UTF-8, but canonicalization resolves the
         // symlink to a non-UTF8 filename. Never serialize it lossily.
@@ -262,6 +276,8 @@ mod tests {
             path: alias.to_str().unwrap().to_owned(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         let request = open_virtual_channel(&item, &[dir.path().to_path_buf()], 9).unwrap();
         assert_eq!(request["method"], "Player.Open");
@@ -274,6 +290,8 @@ mod tests {
             path: "/tmp/a.mkv".to_string(),
             position_ms: 0,
             next_transition_ms: 0,
+            ad: false,
+            interrupt: false,
         };
         assert!(matches!(
             open_virtual_channel(&item, &[], 1),
