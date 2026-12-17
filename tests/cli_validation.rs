@@ -241,3 +241,41 @@ fn maximum_pvr_channel_id_is_accepted_and_persisted_canonically() {
     let last = cli(&db, &["last"]);
     assert_eq!(last.stdout, b"pvr:4294967295\n");
 }
+
+#[test]
+fn ad_breaks_cli_and_segment_report() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("channels.sqlite");
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(media.join(".spots")).unwrap();
+    let film = media.join("film.mkv");
+    let spot = media.join(".spots/spot.mp4");
+    std::fs::write(&film, [7u8; 4096]).unwrap();
+    std::fs::write(&spot, [7u8; 4096]).unwrap();
+    let added = cli(&db, &["add", "Kino", film.to_str().unwrap(), "3600000"]);
+    assert!(added.status.success(), "{added:?}");
+    let plan = format!(
+        r#"{{"interval_ms":600000,"spots":[{{"path":"{}","duration_ms":20000,"weight":4}}]}}"#,
+        spot.display()
+    );
+    let set = cli(&db, &["ads", "Kino", &plan]);
+    assert!(set.status.success(), "{set:?}");
+    for bad in [r#"{"interval_ms":1,"spots":[]}"#, "{", "[]"] {
+        assert!(!cli(&db, &["ads", "Kino", bad]).status.success(), "{bad}");
+    }
+    assert!(!cli(&db, &["ads", "Nowhere", &plan]).status.success());
+    let segment = cli(&db, &["segment", "Kino", media.to_str().unwrap()]);
+    assert!(segment.status.success(), "{segment:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&segment.stdout).unwrap();
+    assert_eq!(reply["interrupt"], true);
+    assert_eq!(reply["ad"], false);
+    assert_eq!(
+        reply["request"]["params"]["item"]["file"],
+        film.to_str().unwrap()
+    );
+    assert!(reply["until_ms"].as_u64().unwrap() > 0);
+    assert!(cli(&db, &["ads", "Kino", "none"]).status.success());
+    let plain = cli(&db, &["segment", "Kino", media.to_str().unwrap()]);
+    let reply: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert_eq!(reply["interrupt"], false);
+}

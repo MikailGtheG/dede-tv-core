@@ -25,6 +25,31 @@ pub struct Slot {
     pub end_ms: u64,
 }
 
+/// Ad breaks of a channel: after every `interval_ms` of a film one spot,
+/// picked at random by weight (1-10). The pick depends on the film and the
+/// break only, so a cycle keeps its length and the schedule stays exact.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdPlan {
+    pub interval_ms: u64,
+    pub spots: Vec<Spot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Spot {
+    pub path: String,
+    pub duration_ms: u64,
+    pub weight: u8,
+}
+
+pub const MIN_AD_INTERVAL_MS: u64 = 60_000;
+pub const MAX_AD_INTERVAL_MS: u64 = 6 * 3_600_000;
+pub const MAX_SPOT_MS: u64 = 10 * 60_000;
+pub const MAX_SPOTS: usize = 200;
+/// No break in a film's last two minutes.
+pub const AD_TAIL_MS: u64 = 120_000;
+/// Breaks per film at most (a week of film at the shortest interval).
+pub const MAX_BREAKS: u64 = 10_080;
+
 /// Upper bound for one EPG query, independent of the requested window.
 pub const MAX_SCHEDULE_SLOTS: usize = 5000;
 
@@ -33,6 +58,11 @@ pub struct Playback {
     pub path: String,
     pub position_ms: u64,
     pub next_transition_ms: u64,
+    /// An ad spot plays.
+    pub ad: bool,
+    /// The film part ends at `next_transition_ms` before its file does:
+    /// the player has to stop it there for the break.
+    pub interrupt: bool,
 }
 
 #[derive(Debug)]
@@ -106,6 +136,14 @@ impl VirtualChannels {
                 value TEXT NOT NULL
             );",
         )?;
+        let has_ads: bool = db.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('channels') WHERE name='ads'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? > 0;
+        if !has_ads {
+            db.execute("ALTER TABLE channels ADD COLUMN ads TEXT", [])?;
+        }
         Ok(Self { db })
     }
 
@@ -204,6 +242,28 @@ impl VirtualChannels {
         Ok(())
     }
 
+    /// Ad breaks for an existing channel (None: none). The films keep their
+    /// cycle start; the schedule shifts by the breaks from then on.
+    pub fn set_ads(&self, name: &str, plan: Option<&AdPlan>) -> Result<()> {
+        if !valid_resume_channel(&format!("virtual:{name}")) {
+            return Err(ScheduleError::InvalidChannel);
+        }
+        if let Some(plan) = plan {
+            if !valid_ad_plan(plan) {
+                return Err(ScheduleError::InvalidPlaylist);
+            }
+        }
+        let payload = plan.map(serde_json::to_string).transpose()?;
+        let changed = self.db.execute(
+            "UPDATE channels SET ads=?1 WHERE name=?2",
+            params![payload, name],
+        )?;
+        if changed == 0 {
+            return Err(ScheduleError::NotFound);
+        }
+        Ok(())
+    }
+
     /// Return local channel names in a stable order for the TV channel picker.
     pub fn list_channels(&self) -> Result<Vec<String>> {
         let mut stmt = self
@@ -243,7 +303,7 @@ impl VirtualChannels {
     }
 
     pub fn current(&self, name: &str, now_ms: u64) -> Result<Playback> {
-        let (videos, start_ms, seed, total) = self.load(name)?;
+        let (videos, start_ms, seed, ads, total) = self.load(name)?;
         if now_ms > i64::MAX as u64 {
             return Err(ScheduleError::InvalidPlaylist);
         }
@@ -252,24 +312,34 @@ impl VirtualChannels {
         let mut position = elapsed % total;
         let playlist = shuffle_cycle(&videos, seed, cycle);
         for video in playlist {
-            if position < video.duration_ms {
-                return Ok(Playback {
-                    path: video.path,
-                    position_ms: position,
-                    next_transition_ms: now_ms
-                        .max(start_ms)
-                        .saturating_add(video.duration_ms - position),
-                });
+            let length = film_length(&video, ads.as_ref(), seed);
+            if position >= length {
+                position -= length;
+                continue;
             }
-            position -= video.duration_ms;
+            for part in segments(&video, ads.as_ref(), seed) {
+                if position < part.length_ms {
+                    return Ok(Playback {
+                        path: part.path,
+                        position_ms: part.offset_ms + position,
+                        next_transition_ms: now_ms
+                            .max(start_ms)
+                            .saturating_add(part.length_ms - position),
+                        ad: part.ad,
+                        interrupt: part.interrupt,
+                    });
+                }
+                position -= part.length_ms;
+            }
         }
         Err(ScheduleError::InvalidPlaylist)
     }
 
     /// Programme items overlapping `[from_ms, until_ms)`, for the EPG.
     /// Returns at most `MAX_SCHEDULE_SLOTS` items.
+    /// Ad breaks stay inside their film's item.
     pub fn schedule(&self, name: &str, from_ms: u64, until_ms: u64) -> Result<Vec<Slot>> {
-        let (videos, start_ms, seed, total) = self.load(name)?;
+        let (videos, start_ms, seed, ads, total) = self.load(name)?;
         if from_ms > until_ms || until_ms > i64::MAX as u64 {
             return Err(ScheduleError::InvalidPlaylist);
         }
@@ -283,7 +353,7 @@ impl VirtualChannels {
         while cycle_start < until_ms && slots.len() < MAX_SCHEDULE_SLOTS {
             let mut item_start = cycle_start;
             for video in shuffle_cycle(&videos, seed, cycle) {
-                let item_end = item_start.saturating_add(video.duration_ms);
+                let item_end = item_start.saturating_add(film_length(&video, ads.as_ref(), seed));
                 if item_end > from_ms && item_start < until_ms {
                     slots.push(Slot {
                         path: video.path,
@@ -302,20 +372,28 @@ impl VirtualChannels {
         Ok(slots)
     }
 
-    fn load(&self, name: &str) -> Result<(Vec<Video>, u64, u64, u64)> {
+    #[allow(clippy::type_complexity)]
+    fn load(&self, name: &str) -> Result<(Vec<Video>, u64, u64, Option<AdPlan>, u64)> {
         // Direct playback and EPG callers must not bypass the picker name validation.
         if !valid_resume_channel(&format!("virtual:{name}")) {
             return Err(ScheduleError::InvalidChannel);
         }
-        let row: Option<(String, i64, i64)> = self
+        let row: Option<(String, i64, i64, Option<String>)> = self
             .db
             .query_row(
-                "SELECT playlist, cycle_start_ms, shuffle_seed FROM channels WHERE name=?1",
+                "SELECT playlist, cycle_start_ms, shuffle_seed, ads FROM channels WHERE name=?1",
                 [name],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let (payload, start_ms, seed) = row.ok_or(ScheduleError::NotFound)?;
+        let (payload, start_ms, seed, ads) = row.ok_or(ScheduleError::NotFound)?;
+        let ads: Option<AdPlan> = ads
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|_| ScheduleError::InvalidPlaylist)?;
+        if ads.as_ref().is_some_and(|plan| !valid_ad_plan(plan)) {
+            return Err(ScheduleError::InvalidPlaylist);
+        }
         let videos: Vec<Video> =
             serde_json::from_str(&payload).map_err(|_| ScheduleError::InvalidPlaylist)?;
         // Revalidate persisted playlists: SQLite can be edited externally.
@@ -341,11 +419,112 @@ impl VirtualChannels {
         }
         let total = videos
             .iter()
-            .try_fold(0u64, |a, v| a.checked_add(v.duration_ms))
+            .try_fold(0u64, |a, v| {
+                a.checked_add(film_length(v, ads.as_ref(), seed as u64))
+            })
             .filter(|n| *n > 0)
             .ok_or(ScheduleError::InvalidPlaylist)?;
-        Ok((videos, start_ms as u64, seed as u64, total))
+        Ok((videos, start_ms as u64, seed as u64, ads, total))
     }
+}
+
+fn valid_ad_plan(plan: &AdPlan) -> bool {
+    (MIN_AD_INTERVAL_MS..=MAX_AD_INTERVAL_MS).contains(&plan.interval_ms)
+        && !plan.spots.is_empty()
+        && plan.spots.len() <= MAX_SPOTS
+        && plan.spots.iter().all(|spot| {
+            !spot.path.trim().is_empty()
+                && spot.path.len() <= 4096
+                && !spot.path.contains('\0')
+                && (1..=MAX_SPOT_MS).contains(&spot.duration_ms)
+                && (1..=10).contains(&spot.weight)
+        })
+}
+
+/// A part of a film's programme item: film from `offset_ms`, or a spot.
+struct Segment {
+    path: String,
+    offset_ms: u64,
+    length_ms: u64,
+    ad: bool,
+    interrupt: bool,
+}
+
+/// FNV-1a: a hash that stays the same across Rust versions.
+fn stable_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn pick_spot<'a>(plan: &'a AdPlan, seed: u64, film: &str, index: u64) -> &'a Spot {
+    let total: u64 = plan.spots.iter().map(|spot| u64::from(spot.weight)).sum();
+    let mut rng = ChaCha8Rng::seed_from_u64(
+        seed ^ stable_hash(film) ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    let mut roll = rng.gen_range(0..total);
+    for spot in &plan.spots {
+        let weight = u64::from(spot.weight);
+        if roll < weight {
+            return spot;
+        }
+        roll -= weight;
+    }
+    &plan.spots[plan.spots.len() - 1]
+}
+
+/// Breaks in a film: every `interval_ms`, none in the last two minutes, at
+/// most `MAX_BREAKS` (bounds the work for absurd durations).
+fn break_count(video: &Video, plan: &AdPlan) -> u64 {
+    video
+        .duration_ms
+        .checked_sub(AD_TAIL_MS + 1)
+        .map_or(0, |room| (room / plan.interval_ms).min(MAX_BREAKS))
+}
+
+fn segments(video: &Video, ads: Option<&AdPlan>, seed: u64) -> Vec<Segment> {
+    let mut parts = Vec::new();
+    let mut offset = 0;
+    if let Some(plan) = ads {
+        for index in 1..=break_count(video, plan) {
+            let cut = index * plan.interval_ms;
+            parts.push(Segment {
+                path: video.path.clone(),
+                offset_ms: offset,
+                length_ms: cut - offset,
+                ad: false,
+                interrupt: true,
+            });
+            let spot = pick_spot(plan, seed, &video.path, index);
+            parts.push(Segment {
+                path: spot.path.clone(),
+                offset_ms: 0,
+                length_ms: spot.duration_ms,
+                ad: true,
+                interrupt: false,
+            });
+            offset = cut;
+        }
+    }
+    parts.push(Segment {
+        path: video.path.clone(),
+        offset_ms: offset,
+        length_ms: video.duration_ms - offset,
+        ad: false,
+        interrupt: false,
+    });
+    parts
+}
+
+/// Length of a film's programme item, breaks included, without building
+/// its parts.
+fn film_length(video: &Video, ads: Option<&AdPlan>, seed: u64) -> u64 {
+    let Some(plan) = ads else {
+        return video.duration_ms;
+    };
+    (1..=break_count(video, plan)).fold(video.duration_ms, |length, index| {
+        length.saturating_add(pick_spot(plan, seed, &video.path, index).duration_ms)
+    })
 }
 
 fn permutation(videos: &[Video], seed: u64, cycle: u64) -> Vec<Video> {
@@ -391,6 +570,166 @@ mod tests {
             duration_ms: ms,
         }
     }
+    fn plan(interval_ms: u64, spots: &[(&str, u64, u8)]) -> AdPlan {
+        AdPlan {
+            interval_ms,
+            spots: spots
+                .iter()
+                .map(|(path, duration_ms, weight)| Spot {
+                    path: (*path).to_owned(),
+                    duration_ms: *duration_ms,
+                    weight: *weight,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn ad_breaks_interrupt_the_film_and_it_continues_where_it_stopped() {
+        let min = 60_000;
+        let mut s = VirtualChannels::open(":memory:").unwrap();
+        s.set_channel("Kino", &[v("/m/film.mkv", 30 * min)], 0)
+            .unwrap();
+        s.set_ads(
+            "Kino",
+            Some(&plan(10 * min, &[("/m/.spots/a.mp4", 30_000, 5)])),
+        )
+        .unwrap();
+        let at = |ms| s.current("Kino", ms).unwrap();
+        let first = at(9 * min);
+        assert_eq!(
+            (first.path.as_str(), first.position_ms),
+            ("/m/film.mkv", 9 * min)
+        );
+        assert!(first.interrupt && !first.ad);
+        assert_eq!(first.next_transition_ms, 10 * min);
+        let spot = at(10 * min + 10_000);
+        assert_eq!(
+            (spot.path.as_str(), spot.position_ms),
+            ("/m/.spots/a.mp4", 10_000)
+        );
+        assert!(spot.ad && !spot.interrupt);
+        assert_eq!(spot.next_transition_ms, 10 * min + 30_000);
+        let back = at(10 * min + 30_000);
+        assert_eq!(
+            (back.path.as_str(), back.position_ms),
+            ("/m/film.mkv", 10 * min)
+        );
+        // Second break at 20 min of film; none in the last two minutes.
+        let last = at(21 * min);
+        assert_eq!(
+            (last.path.as_str(), last.position_ms),
+            ("/m/film.mkv", 20 * min)
+        );
+        assert!(!last.interrupt);
+        assert_eq!(last.next_transition_ms, 31 * min);
+        // The guide shows one item for the film, breaks included.
+        let slots = s.schedule("Kino", 0, 31 * min).unwrap();
+        assert_eq!((slots[0].start_ms, slots[0].end_ms), (0, 31 * min));
+        // Without ads the old schedule is back.
+        s.set_ads("Kino", None).unwrap();
+        assert_eq!(at(10 * min + 10_000).path, "/m/film.mkv");
+    }
+
+    #[test]
+    fn film_length_matches_its_parts_and_breaks_are_bounded() {
+        let ads = plan(60_000, &[("/s/a", 7_000, 3), ("/s/b", 11_000, 8)]);
+        for ms in [1, AD_TAIL_MS, AD_TAIL_MS + 60_001, 7_200_000, 7_380_000] {
+            let film = v("/m/f.mkv", ms);
+            let parts: u64 = segments(&film, Some(&ads), 3)
+                .iter()
+                .map(|p| p.length_ms)
+                .sum();
+            assert_eq!(film_length(&film, Some(&ads), 3), parts, "{ms}");
+        }
+        // 7_380_000 ms: breaks at 1..=120 min, none at 121 (tail).
+        assert_eq!(break_count(&v("/m/f.mkv", 7_380_000), &ads), 120);
+        // A broken duration must not hang or overflow.
+        let huge = v("/m/huge.mkv", u64::MAX / 2);
+        assert_eq!(break_count(&huge, &ads), MAX_BREAKS);
+        assert!(film_length(&huge, Some(&ads), 3) > u64::MAX / 2);
+    }
+
+    #[test]
+    fn spots_are_picked_by_weight() {
+        let min = 60_000;
+        let mut s = VirtualChannels::open(":memory:").unwrap();
+        let films: Vec<Video> = (0..200)
+            .map(|i| v(&format!("/m/{i}.mkv"), 60 * min))
+            .collect();
+        s.set_channel("Kino", &films, 0).unwrap();
+        s.set_ads(
+            "Kino",
+            Some(&plan(
+                5 * min,
+                &[("/s/rare", 1000, 1), ("/s/often", 1000, 9)],
+            )),
+        )
+        .unwrap();
+        let ads = s.load("Kino").unwrap().3.unwrap();
+        let (mut rare, mut often) = (0, 0);
+        for film in &films {
+            for part in segments(film, Some(&ads), 7).iter().filter(|p| p.ad) {
+                if part.path == "/s/rare" {
+                    rare += 1;
+                } else {
+                    often += 1;
+                }
+            }
+        }
+        let share = rare as f64 / (rare + often) as f64;
+        assert!((0.06..0.14).contains(&share), "{rare} / {often}");
+    }
+
+    #[test]
+    fn invalid_ad_plans_and_unknown_channels_are_refused() {
+        let mut s = VirtualChannels::open(":memory:").unwrap();
+        s.set_channel("Kino", &[v("/m/a.mkv", 1_000_000)], 0)
+            .unwrap();
+        for bad in [
+            plan(30_000, &[("/s/a", 1000, 5)]),
+            plan(600_000, &[]),
+            plan(600_000, &[("/s/a", 1000, 0)]),
+            plan(600_000, &[("/s/a", 1000, 11)]),
+            plan(600_000, &[("/s/a", 0, 5)]),
+            plan(600_000, &[("/s/a", MAX_SPOT_MS + 1, 5)]),
+            plan(600_000, &[(" ", 1000, 5)]),
+        ] {
+            assert!(matches!(
+                s.set_ads("Kino", Some(&bad)),
+                Err(ScheduleError::InvalidPlaylist)
+            ));
+        }
+        assert!(matches!(
+            s.set_ads("Nowhere", Some(&plan(600_000, &[("/s/a", 1000, 5)]))),
+            Err(ScheduleError::NotFound)
+        ));
+        // Re-adding the films keeps the breaks of the channel.
+        s.set_ads("Kino", Some(&plan(600_000, &[("/s/a", 1000, 5)])))
+            .unwrap();
+        s.set_channel("Kino", &[v("/m/a.mkv", 2_000_000)], 0)
+            .unwrap();
+        assert!(s.load("Kino").unwrap().3.is_some());
+    }
+
+    #[test]
+    fn older_databases_gain_the_ads_column() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("old.sqlite");
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch(
+            "CREATE TABLE channels (name TEXT PRIMARY KEY, playlist TEXT NOT NULL,
+             cycle_start_ms INTEGER NOT NULL, shuffle_seed INTEGER NOT NULL);
+             INSERT INTO channels VALUES ('Kino', '[{\"path\":\"/m/a.mkv\",\"duration_ms\":5000}]', 0, 1);",
+        )
+        .unwrap();
+        drop(old);
+        let s = VirtualChannels::open(&db).unwrap();
+        assert_eq!(s.current("Kino", 1000).unwrap().position_ms, 1000);
+        drop(s);
+        VirtualChannels::open(&db).unwrap();
+    }
+
     #[test]
     fn remembers_last_selected_channel_after_restart() {
         let dir = tempdir().unwrap();
